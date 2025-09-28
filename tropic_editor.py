@@ -6,7 +6,6 @@ import sys
 import subprocess
 import threading
 import queue
-import select
 import time
 from pygments import lex
 from pygments.lexers import get_lexer_by_name, guess_lexer_for_filename
@@ -1271,9 +1270,14 @@ class TropicCodeEditor:
             # Send input to Python process
             try:
                 user_input = self.current_line
-                self.python_process.stdin.write(user_input + '\n')
+                # Write to stdin in binary mode with proper encoding
+                input_bytes = (user_input + '\n').encode('utf-8')
+                self.python_process.stdin.write(input_bytes)
                 self.python_process.stdin.flush()
                 self.terminal_text.insert('end', '\n')
+            except BrokenPipeError:
+                self.terminal_write("\nProcess has ended\n", 'info')
+                self.interactive_mode = False
             except Exception as e:
                 self.terminal_write(f"\nError sending input: {str(e)}\n", 'error')
         else:
@@ -1284,9 +1288,9 @@ class TropicCodeEditor:
             if command:
                 # Execute the command
                 self.execute_command(command)
-            
-            # Show new prompt after command
-            self.terminal_write("> ", 'prompt')
+            else:
+                # Show new prompt after empty command
+                self.terminal_write("> ", 'prompt')
             
         # Reset current line
         self.current_line = ""
@@ -1299,17 +1303,23 @@ class TropicCodeEditor:
         if not command:
             return
             
-        self.terminal_write(f"> {command}\n", 'info')
+        # Don't show the command again, it's already visible
         
         # Check if this is a Python file to run interactively
-        if command.startswith('python ') and '.py' in command:
+        if command.startswith('python '):
             # Extract the Python file path
-            parts = command.split(' ', 1)
+            parts = command.split(None, 1)  # Split on whitespace
             if len(parts) > 1:
-                filepath = parts[1].strip().strip('"')
+                # Handle various path formats
+                filepath = parts[1].strip().strip('"').strip("'")
+                # Convert to proper path
                 if os.path.exists(filepath):
                     # Run Python file with interactive support
                     self.run_python_interactive(filepath)
+                    return
+                else:
+                    self.terminal_write(f"Error: File not found: {filepath}\n", 'error')
+                    self.terminal_write("> ", 'prompt')
                     return
         
         # For non-interactive commands, run normally
@@ -1359,64 +1369,134 @@ class TropicCodeEditor:
             self.terminal_write(f"Error: {str(e)}\n", 'error')
     
     def run_python_interactive(self, filepath):
-        """Run a Python file with interactive input support"""
+        """Run a Python file with full interactive support"""
         self.terminal_write(f"Running Python script: {filepath}\n", 'info')
         self.terminal_write("-" * 50 + "\n", 'info')
         
         try:
-            # Set up environment for Python
+            # Clean up the filepath
+            filepath = filepath.strip().strip('"').replace('/', '\\')
+            
+            # Set up environment for Python with proper encoding
             env = os.environ.copy()
             env['PYTHONUNBUFFERED'] = '1'
-            env['PYTHONIOENCODING'] = 'utf-8'
+            env['PYTHONIOENCODING'] = 'utf-8:replace'
+            env['PYTHONUTF8'] = '1'
             
-            # Start Python process
+            # Windows-specific: Use CREATE_NEW_CONSOLE to avoid encoding issues
+            startupinfo = None
+            creationflags = 0
+            if platform.system() == 'Windows':
+                startupinfo = subprocess.STARTUPINFO()
+                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startupinfo.wShowWindow = subprocess.SW_HIDE
+                # Don't use CREATE_NEW_CONSOLE, use default console
+                creationflags = subprocess.CREATE_NO_WINDOW
+            
+            # Start Python process with proper configuration
             self.python_process = subprocess.Popen(
-                ['python', '-u', filepath],  # -u for unbuffered output
+                [sys.executable, '-u', '-X', 'utf8', filepath],
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+                stderr=subprocess.PIPE,
                 stdin=subprocess.PIPE,
-                text=True,
-                encoding='utf-8',
-                errors='replace',
                 bufsize=0,
+                universal_newlines=False,  # Use binary mode
                 env=env,
-                cwd=os.getcwd()
+                cwd=os.getcwd(),
+                startupinfo=startupinfo,
+                creationflags=creationflags
             )
             
             # Enable interactive mode
             self.interactive_mode = True
             self.stop_btn.configure(state="normal")
             
-            # Read output in real-time
-            def read_python_output():
+            # Create queues for output handling
+            import queue
+            self.output_queue = queue.Queue()
+            
+            # Read stdout in a separate thread
+            def read_stdout():
                 try:
-                    while self.python_process and self.python_process.poll() is None:
-                        # Read character by character for real-time display
-                        char = self.python_process.stdout.read(1)
-                        if char:
-                            self.terminal_write(char, 'output')
-                            # If we see a question mark or colon, the program might be waiting for input
-                            if char in ['?', ':']:
-                                self.terminal_text.focus_set()
-                                
-                except Exception as e:
+                    while True:
+                        byte = self.python_process.stdout.read(1)
+                        if not byte:
+                            break
+                        try:
+                            # Decode byte to string
+                            char = byte.decode('utf-8', errors='replace')
+                            self.output_queue.put(('stdout', char))
+                        except:
+                            pass
+                except:
                     pass
-                finally:
-                    # Process has ended
-                    if self.python_process:
-                        return_code = self.python_process.poll()
-                        self.terminal_write(f"\n{'-'*50}\n", 'info')
-                        if return_code == 0:
-                            self.terminal_write(f"Process finished successfully\n", 'success')
+                    
+            # Read stderr in a separate thread
+            def read_stderr():
+                try:
+                    while True:
+                        byte = self.python_process.stderr.read(1)
+                        if not byte:
+                            break
+                        try:
+                            char = byte.decode('utf-8', errors='replace')
+                            self.output_queue.put(('stderr', char))
+                        except:
+                            pass
+                except:
+                    pass
+            
+            # Start reader threads
+            threading.Thread(target=read_stdout, daemon=True).start()
+            threading.Thread(target=read_stderr, daemon=True).start()
+            
+            # Process output queue
+            def process_output():
+                buffer = ""
+                while self.python_process and self.python_process.poll() is None:
+                    try:
+                        stream, char = self.output_queue.get(timeout=0.01)
+                        if stream == 'stderr':
+                            self.terminal_write(char, 'error')
                         else:
-                            self.terminal_write(f"Process exited with code {return_code}\n", 'error')
-                    
-                    self.interactive_mode = False
-                    self.python_process = None
-                    self.stop_btn.configure(state="disabled")
-                    
-            # Start output reader thread
-            threading.Thread(target=read_python_output, daemon=True).start()
+                            self.terminal_write(char, 'output')
+                            buffer += char
+                            
+                            # Check if waiting for input
+                            if buffer.endswith('? ') or buffer.endswith(': '):
+                                self.terminal_text.focus_set()
+                                buffer = ""
+                    except queue.Empty:
+                        continue
+                    except:
+                        break
+                
+                # Process any remaining output
+                while not self.output_queue.empty():
+                    try:
+                        stream, char = self.output_queue.get_nowait()
+                        if stream == 'stderr':
+                            self.terminal_write(char, 'error')
+                        else:
+                            self.terminal_write(char, 'output')
+                    except:
+                        break
+                
+                # Process has ended
+                if self.python_process:
+                    return_code = self.python_process.poll()
+                    self.terminal_write(f"\n{'-'*50}\n", 'info')
+                    if return_code == 0:
+                        self.terminal_write(f"Process finished successfully\n", 'success')
+                    else:
+                        self.terminal_write(f"Process exited with code {return_code}\n", 'error')
+                
+                self.interactive_mode = False
+                self.python_process = None
+                self.stop_btn.configure(state="disabled")
+                
+            # Start output processor thread
+            threading.Thread(target=process_output, daemon=True).start()
             
         except Exception as e:
             self.terminal_write(f"Error running Python script: {str(e)}\n", 'error')
